@@ -3448,52 +3448,82 @@ def relayout_tag_letters(master_path: str, old_columns: list[str], new_columns: 
 
 # ---------------------------------------------------------------------------
 # Notice register (OneDrive Excel file, replaces the old Google Apps Script page)
-#   <archive_folder>/Notices/Notice_Register.xlsx ; attachments in Notices/Attachments/<Notice ID>/
+#   <archive_folder>/Notices/Notice_Register.xlsx - sheet "Notices" (one row per notice) and sheet "Replies"
+#   (one row per reply sent, any number per notice); attachments in Notices/Attachments/<Notice ID>/ and the
+#   reply documents in Notices/Attachments/<Notice ID>/Replies/.
 # ---------------------------------------------------------------------------
 NOTICE_COLUMNS = ["Notice ID", "Date Received", "State", "Outlet", "Authority", "Notice Ref No", "Subject",
-                  "Due Date", "Status", "Closed On", "Remarks", "Attachment", "Logged By", "Last Updated"]
+                  "Due Date", "Status", "Closed On", "Remarks", "Attachment", "Closure Attachment", "Logged By", "Last Updated"]
+REPLY_COLUMNS = ["Notice ID", "Reply Date", "Reply Ref No", "Summary", "Attachment", "Logged By", "Logged At"]
 NOTICE_STATUSES = ["Open", "In Progress", "Closed"]
 NOTICE_LOCAL_PATH = "data/Notice_Register.xlsx"
+NOTICE_FILE_TYPES = ["pdf", "png", "jpg", "jpeg", "xlsx", "docx"]
 
 
 def _notice_register_path() -> str:
     return f"{graph_archive_root()}/Notices/Notice_Register.xlsx"
 
 
-def load_notice_register() -> pd.DataFrame:
-    content = b""
+def _download_notice_book() -> bytes:
     cfg = _graph_config()
     if cfg:
         resp = requests.get(_graph_path_url(cfg, _notice_register_path(), "/content"),
                             headers={"Authorization": f"Bearer {_graph_token(cfg)}"}, timeout=60)
-        if resp.status_code not in (404,):
-            resp.raise_for_status()
-            content = resp.content
-    elif Path(NOTICE_LOCAL_PATH).exists():
-        content = Path(NOTICE_LOCAL_PATH).read_bytes()
-    if not content:
-        return pd.DataFrame(columns=NOTICE_COLUMNS)
-    df = pd.read_excel(io.BytesIO(_require_xlsx(content, "The notice register")), engine="openpyxl")
-    for col in NOTICE_COLUMNS:
+        if resp.status_code == 404:
+            return b""
+        resp.raise_for_status()
+        return resp.content
+    if Path(NOTICE_LOCAL_PATH).exists():
+        return Path(NOTICE_LOCAL_PATH).read_bytes()
+    return b""
+
+
+def _tidy_sheet(df: pd.DataFrame | None, columns: list[str], date_cols: tuple[str, ...]) -> pd.DataFrame:
+    df = pd.DataFrame(columns=columns) if df is None else df.copy()
+    for col in columns:
         if col not in df.columns:
             df[col] = None
-    for col in ("Date Received", "Due Date", "Closed On"):
+    for col in date_cols:
         df[col] = [v.date() if pd.notna(v) else None for v in pd.to_datetime(df[col], errors="coerce", dayfirst=True)]
-    df = df[NOTICE_COLUMNS + [c for c in df.columns if c not in NOTICE_COLUMNS]].astype(object)
+    df = df[columns + [c for c in df.columns if c not in columns]].astype(object)
     return df.where(pd.notna(df), None)
 
 
-def save_notice_register(df: pd.DataFrame) -> tuple[bool, str]:
+def load_notice_book() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(notices, replies) from Notice_Register.xlsx. A register made before the reply log simply has no Replies sheet."""
+    content = _download_notice_book()
+    if not content:
+        return (_tidy_sheet(None, NOTICE_COLUMNS, ("Date Received", "Due Date", "Closed On")),
+                _tidy_sheet(None, REPLY_COLUMNS, ("Reply Date",)))
+    sheets = pd.read_excel(io.BytesIO(_require_xlsx(content, "The notice register")), sheet_name=None, engine="openpyxl")
+    notices = sheets.get("Notices")
+    if notices is None:   # an older file: the notices are on its first sheet
+        notices = next(iter(sheets.values()))
+    return (_tidy_sheet(notices, NOTICE_COLUMNS, ("Date Received", "Due Date", "Closed On")),
+            _tidy_sheet(sheets.get("Replies"), REPLY_COLUMNS, ("Reply Date",)))
+
+
+def load_notice_register() -> pd.DataFrame:
+    return load_notice_book()[0]
+
+
+def _write_sheet(writer, name: str, df: pd.DataFrame, date_cols: tuple[str, ...]) -> None:
+    df.to_excel(writer, sheet_name=name, index=False)
+    ws = writer.sheets[name]
+    for i, col in enumerate(df.columns, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = 14 if col in date_cols or col == "Status" else 24
+        if col in date_cols:
+            for r in range(2, len(df) + 2):
+                ws.cell(r, i).number_format = DATE_DISPLAY_FORMAT
+    ws.freeze_panes = "A2"
+
+
+def save_notice_book(notices: pd.DataFrame, replies: pd.DataFrame) -> tuple[bool, str]:
+    """Writes both sheets back (the whole file, as before)."""
     out = io.BytesIO()
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name="Notices", index=False)
-        ws = writer.sheets["Notices"]
-        for i, col in enumerate(df.columns, start=1):
-            ws.column_dimensions[get_column_letter(i)].width = 14 if "Date" in col or col in ("Due Date", "Closed On", "Status") else 24
-            if col in ("Date Received", "Due Date", "Closed On"):
-                for r in range(2, len(df) + 2):
-                    ws.cell(r, i).number_format = DATE_DISPLAY_FORMAT
-        ws.freeze_panes = "A2"
+        _write_sheet(writer, "Notices", notices, ("Date Received", "Due Date", "Closed On"))
+        _write_sheet(writer, "Replies", replies, ("Reply Date",))
     data = out.getvalue()
     if _graph_config():
         return graph_upload_file(_notice_register_path(), data)
@@ -3507,11 +3537,34 @@ def _next_notice_id(df: pd.DataFrame) -> str:
     return f"N-{(max(nums) + 1) if nums else 1:04d}"
 
 
+def _upload_notice_file(notice_id: str, upload, sub_folder: str = "", prefix: str = "") -> tuple[bool, str]:
+    """Puts an uploaded file under Notices/Attachments/<Notice ID>/[sub_folder/] and returns (ok, OneDrive link or error)."""
+    if not _graph_config():
+        return False, "OneDrive (Microsoft Graph) is not set up, so files cannot be kept"
+    folder = f"{graph_archive_root()}/Notices/Attachments/{notice_id}" + (f"/{sub_folder}" if sub_folder else "")
+    return graph_upload_file(f"{folder}/{prefix}{upload.name}", upload.getvalue())
+
+
+def _reply_summary(notices: pd.DataFrame, replies: pd.DataFrame) -> pd.DataFrame:
+    """Adds 'Replies' (how many) and 'Last Reply' (latest reply date) to each notice, for the list."""
+    out = notices.copy()
+    if replies.empty:
+        out["Replies"], out["Last Reply"] = 0, None
+        return out
+    ids = replies["Notice ID"].astype(str)
+    counts = ids.value_counts()
+    last = pd.to_datetime(replies["Reply Date"], errors="coerce").groupby(ids).max()
+    key = out["Notice ID"].astype(str)
+    out["Replies"] = key.map(counts).fillna(0).astype(int)
+    out["Last Reply"] = [v.date() if pd.notna(v) else None for v in key.map(last)]
+    return out
+
+
 def render_notice_register(df_units: pd.DataFrame) -> None:
     st.markdown("### Notice Register")
-    st.caption(f"Notices from labour / shops & establishment authorities, saved in OneDrive `{_notice_register_path()}`.")
+    st.caption(f"Notices from labour / shops & establishment authorities and the replies sent, saved in OneDrive `{_notice_register_path()}`.")
     try:
-        notices = load_notice_register()
+        notices, replies = load_notice_book()
     except Exception as exc:
         st.error(f"Could not read the notice register: {exc}")
         return
@@ -3527,11 +3580,14 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
     due = pd.to_datetime(notices["Due Date"], errors="coerce")
     overdue = open_mask & due.notna() & (due < pd.Timestamp(today))
     closed = pd.to_datetime(notices["Closed On"], errors="coerce")
-    k1, k2, k3, k4 = st.columns(4)
+    replied_ids = set(replies["Notice ID"].dropna().astype(str))
+    no_reply = open_mask & ~notices["Notice ID"].astype(str).isin(replied_ids)
+    k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Open notices", int(open_mask.sum()))
     k2.metric("Overdue", int(overdue.sum()))
-    k3.metric("Closed this month", int(((closed.dt.month == today.month) & (closed.dt.year == today.year)).sum()))
-    k4.metric("Total logged", len(notices))
+    k3.metric("Open, no reply yet", int(no_reply.sum()))
+    k4.metric("Closed this month", int(((closed.dt.month == today.month) & (closed.dt.year == today.year)).sum()))
+    k5.metric("Total logged", len(notices))
 
     with st.expander("➕ Log a new notice", expanded=notices.empty):
         c1, c2 = st.columns(2)
@@ -3546,24 +3602,24 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
             n_ref = st.text_input("Notice reference no.", key="nt_ref")
             n_subject = st.text_area("Subject / what the notice asks for", key="nt_subject", height=90)
             n_by = st.text_input("Logged by", key="nt_by")
-        n_file = st.file_uploader("Attach the notice (PDF / image, optional)", type=["pdf", "png", "jpg", "jpeg", "xlsx", "docx"], key="nt_file")
+        n_file = st.file_uploader("Attach the notice (PDF / image, optional)", type=NOTICE_FILE_TYPES, key="nt_file")
         if st.button("Save notice", type="primary", key="nt_save"):
             if not n_subject.strip() and not n_ref.strip():
                 st.error("Enter at least the notice reference or the subject.")
             else:
-                fresh = load_notice_register()
+                fresh, fresh_replies = load_notice_book()
                 notice_id = _next_notice_id(fresh)
                 link = ""
                 if n_file is not None and _graph_config():
-                    ok, link = graph_upload_file(f"{graph_archive_root()}/Notices/Attachments/{notice_id}/{n_file.name}", n_file.getvalue())
+                    ok, link = _upload_notice_file(notice_id, n_file)
                     if not ok:
                         st.warning(f"The notice is saved, but the attachment upload failed: {link}")
                         link = ""
                 row = {"Notice ID": notice_id, "Date Received": n_received, "State": n_state, "Outlet": n_outlet,
                        "Authority": n_authority.strip(), "Notice Ref No": n_ref.strip(), "Subject": n_subject.strip(),
                        "Due Date": n_due, "Status": "Open", "Closed On": None, "Remarks": "", "Attachment": link,
-                       "Logged By": n_by.strip(), "Last Updated": datetime.now().strftime("%d/%m/%Y %H:%M")}
-                ok, msg = save_notice_register(pd.concat([fresh, pd.DataFrame([row])], ignore_index=True))
+                       "Closure Attachment": "", "Logged By": n_by.strip(), "Last Updated": datetime.now().strftime("%d/%m/%Y %H:%M")}
+                ok, msg = save_notice_book(pd.concat([fresh, pd.DataFrame([row])], ignore_index=True), fresh_replies)
                 if ok:
                     st.session_state["notice_saved_note"] = f"✅ Notice {notice_id} saved."
                     st.rerun()
@@ -3587,25 +3643,84 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
         view = view[view["Status"].astype(str) != "Closed"]
     elif flt_status != "All":
         view = view[view["Status"].astype(str) == flt_status]
-    view = view.copy()
+    view = _reply_summary(view, replies)
     view_due = pd.to_datetime(view["Due Date"], errors="coerce")
     view.insert(1, "Overdue", (view["Status"].astype(str) != "Closed") & view_due.notna() & (view_due < pd.Timestamp(today)))
+    front = ["Notice ID", "Overdue", "Date Received", "State", "Outlet", "Authority", "Notice Ref No", "Subject", "Due Date",
+             "Status", "Replies", "Last Reply"]
+    view = view[front + [c for c in view.columns if c not in front]]
     st.dataframe(
         view, hide_index=True, use_container_width=True,
         column_config={
             "Date Received": st.column_config.DateColumn(format="DD/MM/YYYY"),
             "Due Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
             "Closed On": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Attachment": st.column_config.LinkColumn(display_text="Open"),
+            "Last Reply": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Attachment": st.column_config.LinkColumn("Notice file", display_text="Open"),
+            "Closure Attachment": st.column_config.LinkColumn("Closure file", display_text="Open"),
             "Overdue": st.column_config.CheckboxColumn(),
         },
     )
 
+    ids = notices["Notice ID"].dropna().astype(str).tolist()
+    label = lambda i: f"{i} · " + " | ".join(
+        str(v) for v in notices.loc[notices["Notice ID"].astype(str) == i, ["Outlet", "Notice Ref No", "Status"]].iloc[0].tolist())
+
+    # ---- replies: log the reply sent for a notice, with its date and the reply document
+    with st.expander("↩️ Replies to a notice - log a reply", expanded=False):
+        r_pick = st.selectbox("Notice", ids, format_func=label, key="nt_r_pick")
+        cur = notices[notices["Notice ID"].astype(str) == r_pick].iloc[0]
+        st.caption(f"Received {cur['Date Received'].strftime('%d/%m/%Y') if cur['Date Received'] else '-'}"
+                   f" · from {cur['Authority'] or '-'} · due {cur['Due Date'].strftime('%d/%m/%Y') if cur['Due Date'] else '-'}"
+                   f" · {cur['Subject'] or ''}")
+        these = replies[replies["Notice ID"].astype(str) == r_pick].sort_values("Reply Date", na_position="first")
+        if these.empty:
+            st.info("No reply logged for this notice yet.")
+        else:
+            st.dataframe(
+                these.drop(columns=["Notice ID"]), hide_index=True, use_container_width=True,
+                column_config={"Reply Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                               "Attachment": st.column_config.LinkColumn("Reply document", display_text="Open")},
+            )
+        st.markdown("**Log a reply sent**")
+        r1, r2 = st.columns(2)
+        with r1:
+            r_date = st.date_input("Reply date", value=today, format="DD/MM/YYYY", key=f"nt_r_date_{r_pick}")
+            r_ref = st.text_input("Reply reference / letter no. (optional)", key=f"nt_r_ref_{r_pick}")
+        with r2:
+            r_summary = st.text_area("What the reply says / documents sent", height=90, key=f"nt_r_sum_{r_pick}")
+            r_by = st.text_input("Logged by", key=f"nt_r_by_{r_pick}")
+        r_file = st.file_uploader("Attach the reply document", type=NOTICE_FILE_TYPES, key=f"nt_r_file_{r_pick}")
+        if st.button("Save reply", type="primary", key=f"nt_r_save_{r_pick}"):
+            if r_file is None:
+                st.error("Attach the reply document.")
+            elif r_date and cur["Date Received"] and r_date < cur["Date Received"]:
+                st.error("The reply date is before the date the notice was received.")
+            else:
+                ok, link = _upload_notice_file(r_pick, r_file, "Replies", f"{r_date:%Y-%m-%d} ")
+                if not ok:
+                    st.error(f"❌ The reply was not saved - the document could not be uploaded: {link}")
+                else:
+                    fresh, fresh_replies = load_notice_book()
+                    idx = fresh.index[fresh["Notice ID"].astype(str) == r_pick]
+                    if len(idx) == 0:
+                        st.error("That notice is no longer in the register (someone may have removed it).")
+                    else:
+                        now = datetime.now().strftime("%d/%m/%Y %H:%M")
+                        reply = {"Notice ID": r_pick, "Reply Date": r_date, "Reply Ref No": r_ref.strip(), "Summary": r_summary.strip(),
+                                 "Attachment": link, "Logged By": r_by.strip(), "Logged At": now}
+                        i = idx[0]
+                        if str(fresh.at[i, "Status"]) == "Open":   # a reply has gone out: the notice is being handled
+                            fresh.at[i, "Status"] = "In Progress"
+                        fresh.at[i, "Last Updated"] = now
+                        ok, msg = save_notice_book(fresh, pd.concat([fresh_replies, pd.DataFrame([reply])], ignore_index=True))
+                        if ok:
+                            st.session_state["notice_saved_note"] = f"✅ Reply of {r_date:%d/%m/%Y} logged for notice {r_pick}."
+                            st.rerun()
+                        st.error(f"❌ Could not save the notice register: {msg}")
+
     with st.expander("✏️ Update a notice"):
-        ids = notices["Notice ID"].dropna().astype(str).tolist()
-        pick = st.selectbox("Notice", ids, format_func=lambda i: f"{i} · " + " | ".join(
-            str(v) for v in notices.loc[notices["Notice ID"].astype(str) == i, ["Outlet", "Notice Ref No", "Status"]].iloc[0].tolist()),
-            key="nt_pick")
+        pick = st.selectbox("Notice", ids, format_func=label, key="nt_pick")
         cur = notices[notices["Notice ID"].astype(str) == pick].iloc[0]
         u1, u2 = st.columns(2)
         with u1:
@@ -3615,10 +3730,10 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
         with u2:
             u_due = st.date_input("Due by", value=cur["Due Date"] if pd.notna(cur["Due Date"]) else None, format="DD/MM/YYYY", key=f"nt_u_due_{pick}")
             u_remarks = st.text_area("Remarks / action taken", value="" if pd.isna(cur["Remarks"]) else str(cur["Remarks"]), key=f"nt_u_rem_{pick}")
-        u_file = st.file_uploader("Add the reply / closure document (optional)", type=["pdf", "png", "jpg", "jpeg", "xlsx", "docx"], key=f"nt_u_file_{pick}")
+        u_file = st.file_uploader("Closure document (optional - replies go under 'Replies to a notice')", type=NOTICE_FILE_TYPES, key=f"nt_u_file_{pick}")
         b1, b2 = st.columns([1, 1])
         if b1.button("Save changes", type="primary", key=f"nt_u_save_{pick}"):
-            fresh = load_notice_register()
+            fresh, fresh_replies = load_notice_book()
             idx = fresh.index[fresh["Notice ID"].astype(str) == pick]
             if len(idx) == 0:
                 st.error("That notice is no longer in the register (someone may have removed it).")
@@ -3630,12 +3745,12 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
                 fresh.at[i, "Remarks"] = u_remarks.strip()
                 fresh.at[i, "Last Updated"] = datetime.now().strftime("%d/%m/%Y %H:%M")
                 if u_file is not None and _graph_config():
-                    ok, link = graph_upload_file(f"{graph_archive_root()}/Notices/Attachments/{pick}/{u_file.name}", u_file.getvalue())
+                    ok, link = _upload_notice_file(pick, u_file, "Closure")
                     if ok:
-                        fresh.at[i, "Attachment"] = link
+                        fresh.at[i, "Closure Attachment"] = link   # the notice's own attachment stays as it is
                     else:
                         st.warning(f"Attachment upload failed: {link}")
-                ok, msg = save_notice_register(fresh)
+                ok, msg = save_notice_book(fresh, fresh_replies)
                 if ok:
                     st.session_state["notice_saved_note"] = f"✅ Notice {pick} updated ({u_status})."
                     st.rerun()
@@ -3643,10 +3758,11 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
         if b2.button("Delete this notice", key=f"nt_u_del_{pick}"):
             st.session_state[f"nt_confirm_del_{pick}"] = True
         if st.session_state.get(f"nt_confirm_del_{pick}"):
-            st.warning(f"Delete notice {pick} from the register? This cannot be undone from the app.")
+            st.warning(f"Delete notice {pick} and its logged replies from the register? This cannot be undone from the app.")
             if st.button("Yes, delete it", key=f"nt_u_del_yes_{pick}"):
-                fresh = load_notice_register()
-                ok, msg = save_notice_register(fresh[fresh["Notice ID"].astype(str) != pick])
+                fresh, fresh_replies = load_notice_book()
+                ok, msg = save_notice_book(fresh[fresh["Notice ID"].astype(str) != pick],
+                                           fresh_replies[fresh_replies["Notice ID"].astype(str) != pick])
                 st.session_state.pop(f"nt_confirm_del_{pick}", None)
                 if ok:
                     st.session_state["notice_saved_note"] = f"🗑️ Notice {pick} deleted."
