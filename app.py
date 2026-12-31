@@ -26,6 +26,10 @@ from openpyxl.utils import get_column_letter
 
 custom_css = """
 <style>
+.nt-sum{margin:.35rem 0 .6rem;font-size:.95rem;color:#3d3d3d;display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.nt-pill{display:inline-block;padding:.15rem .65rem;border-radius:999px;font-size:.82rem;font-weight:600}
+.nt-open{background:#fde2e1;color:#a61b1b}.nt-in-progress{background:#fff1cc;color:#8a5a00}
+.nt-closed{background:#dcf3e3;color:#17643a}.nt-overdue{background:#a61b1b;color:#fff}
 /* Global Background & Font */
 html, body, [class*="css"] {
     font-family: 'Inter', 'Segoe UI', Roboto, Arial, sans-serif;
@@ -318,8 +322,9 @@ def graph_archive_root() -> str:
     return str(cfg.get("archive_folder") or "HR_Compliance_Archive").strip("/")
 
 
-def graph_upload_file(rel_path: str, file_bytes: bytes) -> tuple[bool, str]:
+def graph_upload_file(rel_path: str, file_bytes: bytes, keep_both: bool = False) -> tuple[bool, str]:
     """Upload bytes to <drive_user>'s OneDrive at rel_path (folders are created as needed).
+    keep_both: a file of the same name already there is kept and the new one gets a numbered name.
     Returns (True, webUrl) or (False, error message)."""
     cfg = _graph_config()
     if not cfg:
@@ -327,6 +332,7 @@ def graph_upload_file(rel_path: str, file_bytes: bytes) -> tuple[bool, str]:
     try:
         resp = requests.put(
             _graph_path_url(cfg, rel_path, "/content"),
+            params={"@microsoft.graph.conflictBehavior": "rename"} if keep_both else None,
             headers={"Authorization": f"Bearer {_graph_token(cfg)}", "Content-Type": "application/octet-stream"},
             data=file_bytes,
             timeout=120,
@@ -3533,7 +3539,14 @@ def save_notice_book(notices: pd.DataFrame, replies: pd.DataFrame) -> tuple[bool
 
 
 def _next_notice_id(df: pd.DataFrame) -> str:
-    nums = [int(m.group(1)) for v in df["Notice ID"].dropna().astype(str) for m in [re.fullmatch(r"N-(\d+)", v.strip())] if m]
+    used = df["Notice ID"].dropna().astype(str).tolist()
+    if _graph_config():   # also the attachment folders of deleted notices, so their files never join a new notice
+        try:
+            used += _graph_children_raw(_graph_config(), _graph_token(_graph_config()),
+                                        f"{graph_archive_root()}/Notices/Attachments")[0]
+        except Exception:
+            pass
+    nums = [int(m.group(1)) for v in used for m in [re.fullmatch(r"N-(\d+)", v.strip())] if m]
     return f"N-{(max(nums) + 1) if nums else 1:04d}"
 
 
@@ -3542,7 +3555,52 @@ def _upload_notice_file(notice_id: str, upload, sub_folder: str = "", prefix: st
     if not _graph_config():
         return False, "OneDrive (Microsoft Graph) is not set up, so files cannot be kept"
     folder = f"{graph_archive_root()}/Notices/Attachments/{notice_id}" + (f"/{sub_folder}" if sub_folder else "")
-    return graph_upload_file(f"{folder}/{prefix}{upload.name}", upload.getvalue())
+    return graph_upload_file(f"{folder}/{prefix}{upload.name}", upload.getvalue(), keep_both=True)
+
+
+def _links(value) -> list[str]:
+    """The links in an Attachment cell: one per line (31 Dec 2026: a notice can carry several files)."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return []
+    return [x.strip() for x in str(value).splitlines() if x.strip()]
+
+
+def _upload_notice_files(notice_id: str, uploads, sub_folder: str = "") -> tuple[list[str], list[str]]:
+    """Uploads every file; returns (links, error messages)."""
+    links, errors = [], []
+    for up in uploads or []:
+        ok, res = _upload_notice_file(notice_id, up, sub_folder)
+        (links if ok else errors).append(res if ok else f"{up.name}: {res}")
+    return links, errors
+
+
+NOTICE_FILE_KINDS = (("", "Notice file"), ("Closure", "Closure notice file"), ("Replies", "Reply document"))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def notice_files(notice_id: str) -> list[dict]:
+    """Every file kept in OneDrive for a notice: Attachments/<ID>/ (the notice), /Closure and /Replies."""
+    cfg = _graph_config()
+    if not cfg:
+        return []
+    token = _graph_token(cfg)
+    base = f"{graph_archive_root()}/Notices/Attachments/{notice_id}"
+    out = []
+    for sub, kind in NOTICE_FILE_KINDS:
+        _, files = _graph_children_raw(cfg, token, f"{base}/{sub}" if sub else base)
+        out += [{**f, "kind": kind, "sub": sub} for f in files]
+    return out
+
+
+def notice_files_zip(files: list[dict]) -> bytes:
+    """One zip of the notice's files, in folders Notice / Closure / Replies."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            resp = requests.get(f["download_url"], timeout=120)
+            resp.raise_for_status()
+            zf.writestr(f"{f['sub'] or 'Notice'}/{f['name']}", resp.content)
+    return buf.getvalue()
 
 
 def _reply_summary(notices: pd.DataFrame, replies: pd.DataFrame) -> pd.DataFrame:
@@ -3570,6 +3628,8 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
         return
     if st.session_state.get("notice_saved_note"):
         st.success(st.session_state.pop("notice_saved_note"))
+    if st.session_state.get("notice_saved_warn"):
+        st.warning(st.session_state.pop("notice_saved_warn"))
 
     state_col = next((c for c in ["State", "STATE", "State/Region", "Region"] if c in df_units.columns), None)
     units = df_units[["Unit"] + ([state_col] if state_col else [])].dropna(subset=["Unit"]).drop_duplicates()
@@ -3602,19 +3662,22 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
             n_ref = st.text_input("Notice reference no.", key="nt_ref")
             n_subject = st.text_area("Subject / what the notice asks for", key="nt_subject", height=90)
             n_by = st.text_input("Logged by", key="nt_by")
-        n_file = st.file_uploader("Attach the notice (PDF / image, optional)", type=NOTICE_FILE_TYPES, key="nt_file")
+        n_files = st.file_uploader("Attach the notice - one or more files (PDF / image, optional)", type=NOTICE_FILE_TYPES,
+                                   accept_multiple_files=True, key="nt_file")
         if st.button("Save notice", type="primary", key="nt_save"):
             if not n_subject.strip() and not n_ref.strip():
                 st.error("Enter at least the notice reference or the subject.")
             else:
                 fresh, fresh_replies = load_notice_book()
                 notice_id = _next_notice_id(fresh)
-                link = ""
-                if n_file is not None and _graph_config():
-                    ok, link = _upload_notice_file(notice_id, n_file)
-                    if not ok:
-                        st.warning(f"The notice is saved, but the attachment upload failed: {link}")
-                        link = ""
+                link, warn = "", ""
+                if n_files and not _graph_config():
+                    warn = "OneDrive is not set up, so the attached files were not kept."
+                elif n_files:
+                    links, errors = _upload_notice_files(notice_id, n_files)
+                    link = "\n".join(dict.fromkeys(links))
+                    if errors:
+                        warn = "The notice is saved, but these files did not upload: " + "; ".join(errors)
                 row = {"Notice ID": notice_id, "Date Received": n_received, "State": n_state, "Outlet": n_outlet,
                        "Authority": n_authority.strip(), "Notice Ref No": n_ref.strip(), "Subject": n_subject.strip(),
                        "Due Date": n_due, "Status": "Open", "Closed On": None, "Remarks": "", "Attachment": link,
@@ -3622,6 +3685,9 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
                 ok, msg = save_notice_book(pd.concat([fresh, pd.DataFrame([row])], ignore_index=True), fresh_replies)
                 if ok:
                     st.session_state["notice_saved_note"] = f"✅ Notice {notice_id} saved."
+                    if warn:
+                        st.session_state["notice_saved_warn"] = warn
+                    notice_files.clear()
                     st.rerun()
                 st.error(f"❌ Could not save the notice register: {msg}")
 
@@ -3638,7 +3704,8 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
     if flt_outlet != "All":
         view = view[view["Outlet"].astype(str) == flt_outlet]
     with f3:
-        flt_status = st.selectbox("Filter: Status", ["Not closed", "All"] + NOTICE_STATUSES, key="nt_f_status")
+        # 31 Dec 2026 (user): every notice shows when the page opens - no default "Not closed" filter
+        flt_status = st.selectbox("Filter: Status", ["All", "Not closed"] + NOTICE_STATUSES, key="nt_f_status")
     if flt_status == "Not closed":
         view = view[view["Status"].astype(str) != "Closed"]
     elif flt_status != "All":
@@ -3646,25 +3713,96 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
     view = _reply_summary(view, replies)
     view_due = pd.to_datetime(view["Due Date"], errors="coerce")
     view.insert(1, "Overdue", (view["Status"].astype(str) != "Closed") & view_due.notna() & (view_due < pd.Timestamp(today)))
-    front = ["Notice ID", "Overdue", "Date Received", "State", "Outlet", "Authority", "Notice Ref No", "Subject", "Due Date",
-             "Status", "Replies", "Last Reply"]
-    view = view[front + [c for c in view.columns if c not in front]]
+    front = ["Notice ID", "Status", "Overdue", "Date Received", "State", "Outlet", "Authority", "Notice Ref No", "Subject",
+             "Due Date", "Replies", "Last Reply"]
+    view = view[front + [c for c in view.columns if c not in front]].reset_index(drop=True)
+    n_files = view["Attachment"].map(lambda v: len(_links(v))) + view["Closure Attachment"].map(lambda v: len(_links(v)))
+    view["Attachment"] = view["Attachment"].map(lambda v: (_links(v) or [None])[0])
+    view["Closure Attachment"] = view["Closure Attachment"].map(lambda v: (_links(v) or [None])[0])
+    view.insert(view.columns.get_loc("Attachment"), "Files", n_files + view["Replies"].astype(int))
+
+    counts = view["Status"].astype(str).value_counts()
+    st.markdown(
+        f"<div class='nt-sum'>Showing <b>{len(view)}</b> of <b>{len(notices)}</b> notices"
+        + "".join(f"<span class='nt-pill nt-{s.lower().replace(' ', '-')}'>{s}: {int(counts.get(s, 0))}</span>" for s in NOTICE_STATUSES)
+        + (f"<span class='nt-pill nt-overdue'>Overdue: {int(view['Overdue'].sum())}</span>" if view["Overdue"].any() else "")
+        + "</div>", unsafe_allow_html=True)
+
+    STATUS_LOOK = {"Open": "background-color:#fde2e1;color:#a61b1b;font-weight:700",
+                   "In Progress": "background-color:#fff1cc;color:#8a5a00;font-weight:700",
+                   "Closed": "background-color:#dcf3e3;color:#17643a;font-weight:700"}
+
+    def _row_look(row):
+        tint = "background-color:#fff6f5" if row["Overdue"] else ""
+        return [STATUS_LOOK.get(str(row["Status"]), "") if c == "Status" else tint for c in row.index]
+
+    styled = view.style.apply(_row_look, axis=1)
     st.dataframe(
-        view, hide_index=True, use_container_width=True,
+        styled, hide_index=True, use_container_width=True,
+        height=min(38 + 35 * max(len(view), 1), 640),
         column_config={
-            "Date Received": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Due Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Closed On": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Last Reply": st.column_config.DateColumn(format="DD/MM/YYYY"),
-            "Attachment": st.column_config.LinkColumn("Notice file", display_text="Open"),
-            "Closure Attachment": st.column_config.LinkColumn("Closure file", display_text="Open"),
-            "Overdue": st.column_config.CheckboxColumn(),
+            "Notice ID": st.column_config.TextColumn("Notice ID", width=90, pinned=True),
+            "Status": st.column_config.TextColumn("Status", width=110, pinned=True),
+            "Overdue": st.column_config.CheckboxColumn("Overdue", width=80),
+            "Date Received": st.column_config.DateColumn("Received", format="DD/MM/YYYY", width=105),
+            "State": st.column_config.TextColumn(width=130),
+            "Outlet": st.column_config.TextColumn(width=200),
+            "Authority": st.column_config.TextColumn(width=240),
+            "Notice Ref No": st.column_config.TextColumn(width=180),
+            "Subject": st.column_config.TextColumn(width=320),
+            "Due Date": st.column_config.DateColumn(format="DD/MM/YYYY", width=105),
+            "Replies": st.column_config.NumberColumn(width=75),
+            "Last Reply": st.column_config.DateColumn(format="DD/MM/YYYY", width=105),
+            "Closed On": st.column_config.DateColumn(format="DD/MM/YYYY", width=105),
+            "Remarks": st.column_config.TextColumn(width=320),
+            "Files": st.column_config.NumberColumn("Files", width=70, help="All files of the notice (notice, closure, replies) - see 📎 Files of a notice"),
+            "Attachment": st.column_config.LinkColumn("Open notice file", display_text="Open", width=140),
+            "Closure Attachment": st.column_config.LinkColumn("Closure Notice file", display_text="Open", width=150),
+            "Logged By": st.column_config.TextColumn(width=150),
+            "Last Updated": st.column_config.TextColumn(width=140),
         },
     )
+    st.caption("Scroll the table sideways to see every column; hover a cell to read long text. Notice ID and Status stay pinned on the left. "
+               "A notice with several files opens its first one here - all of them are in 📎 Files of a notice.")
 
     ids = notices["Notice ID"].dropna().astype(str).tolist()
     label = lambda i: f"{i} · " + " | ".join(
         str(v) for v in notices.loc[notices["Notice ID"].astype(str) == i, ["Outlet", "Notice Ref No", "Status"]].iloc[0].tolist())
+
+    # ---- files (31 Dec 2026): every file of a notice, each to open, and all of them in one zip
+    with st.expander("📎 Files of a notice - view & download all", expanded=False):
+        f_pick = st.selectbox("Notice", ids, format_func=label, key="nt_f_pick")
+        if not _graph_config():
+            st.info("OneDrive is not set up here, so the files cannot be listed.")
+        else:
+            try:
+                files = notice_files(f_pick)
+                if st.button("🔄 Refresh the list", key=f"nt_f_refresh_{f_pick}"):
+                    notice_files.clear()
+                    files = notice_files(f_pick)
+            except Exception as exc:
+                files = None
+                st.error(f"Could not read the notice's files from OneDrive: {exc}")
+            if files == []:
+                st.info("No files uploaded for this notice yet.")
+            elif files:
+                st.dataframe(
+                    pd.DataFrame([{"Type": f["kind"], "File": f["name"], "Size (KB)": f["size_kb"], "Uploaded": f["modified"],
+                                   "Open": f["web_url"]} for f in files]),
+                    hide_index=True, use_container_width=True,
+                    column_config={"File": st.column_config.TextColumn(width=360),
+                                   "Open": st.column_config.LinkColumn("Open", display_text="Open", width=80)})
+                zkey = f"nt_zip_{f_pick}_" + "|".join(f"{f['sub']}/{f['name']}/{f['modified']}" for f in files)
+                if st.button(f"Prepare all {len(files)} files as one zip", key=f"nt_zip_btn_{f_pick}"):
+                    with st.spinner("Collecting the files from OneDrive..."):
+                        try:
+                            st.session_state[zkey] = notice_files_zip(files)
+                        except Exception as exc:
+                            st.error(f"Could not collect the files: {exc}")
+                if st.session_state.get(zkey):
+                    st.download_button(f"⬇️ Download all files of {f_pick} (zip)", st.session_state[zkey],
+                                       file_name=f"{f_pick} files.zip", mime="application/zip", type="primary",
+                                       key=f"nt_zip_dl_{f_pick}")
 
     # ---- replies: log the reply sent for a notice, with its date and the reply document
     with st.expander("↩️ Replies to a notice - log a reply", expanded=False):
@@ -3716,6 +3854,7 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
                         ok, msg = save_notice_book(fresh, pd.concat([fresh_replies, pd.DataFrame([reply])], ignore_index=True))
                         if ok:
                             st.session_state["notice_saved_note"] = f"✅ Reply of {r_date:%d/%m/%Y} logged for notice {r_pick}."
+                            notice_files.clear()
                             st.rerun()
                         st.error(f"❌ Could not save the notice register: {msg}")
 
@@ -3730,7 +3869,11 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
         with u2:
             u_due = st.date_input("Due by", value=cur["Due Date"] if pd.notna(cur["Due Date"]) else None, format="DD/MM/YYYY", key=f"nt_u_due_{pick}")
             u_remarks = st.text_area("Remarks / action taken", value="" if pd.isna(cur["Remarks"]) else str(cur["Remarks"]), key=f"nt_u_rem_{pick}")
-        u_file = st.file_uploader("Closure document (optional - replies go under 'Replies to a notice')", type=NOTICE_FILE_TYPES, key=f"nt_u_file_{pick}")
+        uf1, uf2 = st.columns(2)
+        u_more = uf1.file_uploader("Add more notice files (optional)", type=NOTICE_FILE_TYPES, accept_multiple_files=True,
+                                   key=f"nt_u_more_{pick}")
+        u_files = uf2.file_uploader("Closure notice files (optional - replies go under 'Replies to a notice')",
+                                    type=NOTICE_FILE_TYPES, accept_multiple_files=True, key=f"nt_u_file_{pick}")
         b1, b2 = st.columns([1, 1])
         if b1.button("Save changes", type="primary", key=f"nt_u_save_{pick}"):
             fresh, fresh_replies = load_notice_book()
@@ -3744,15 +3887,24 @@ def render_notice_register(df_units: pd.DataFrame) -> None:
                 fresh.at[i, "Due Date"] = u_due
                 fresh.at[i, "Remarks"] = u_remarks.strip()
                 fresh.at[i, "Last Updated"] = datetime.now().strftime("%d/%m/%Y %H:%M")
-                if u_file is not None and _graph_config():
-                    ok, link = _upload_notice_file(pick, u_file, "Closure")
-                    if ok:
-                        fresh.at[i, "Closure Attachment"] = link   # the notice's own attachment stays as it is
-                    else:
-                        st.warning(f"Attachment upload failed: {link}")
+                warn = ""
+                if (u_more or u_files) and not _graph_config():
+                    warn = "OneDrive is not set up, so the attached files were not kept."
+                elif u_more or u_files:   # added to the files already there (31 Dec 2026)
+                    errors = []
+                    for col, ups, sub in (("Attachment", u_more, ""), ("Closure Attachment", u_files, "Closure")):
+                        links, errs = _upload_notice_files(pick, ups, sub)
+                        errors += errs
+                        if links:
+                            fresh.at[i, col] = "\n".join(dict.fromkeys(_links(fresh.at[i, col]) + links))
+                    if errors:
+                        warn = "The notice is updated, but these files did not upload: " + "; ".join(errors)
                 ok, msg = save_notice_book(fresh, fresh_replies)
                 if ok:
                     st.session_state["notice_saved_note"] = f"✅ Notice {pick} updated ({u_status})."
+                    if warn:
+                        st.session_state["notice_saved_warn"] = warn
+                    notice_files.clear()
                     st.rerun()
                 st.error(f"❌ Could not save the notice register: {msg}")
         if b2.button("Delete this notice", key=f"nt_u_del_{pick}"):
